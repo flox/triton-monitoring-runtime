@@ -1,0 +1,655 @@
+{
+  "lockfile-version": 1,
+  "manifest": {
+    "version": 1,
+    "install": {
+      "curl": {
+        "pkg-path": "curl"
+      },
+      "grafana": {
+        "pkg-path": "grafana"
+      },
+      "jq": {
+        "pkg-path": "jq"
+      },
+      "prometheus": {
+        "pkg-path": "prometheus"
+      },
+      "triton-monitoring": {
+        "pkg-path": "flox/triton-flox-monitoring",
+        "systems": [
+          "x86_64-linux",
+          "aarch64-darwin"
+        ]
+      }
+    },
+    "hook": {
+      "on-activate": "  # ── Runtime defaults (override at activation: VAR=value flox activate -s) ──\n  export TRITON_HOST=\"${TRITON_HOST:-steve-ethos.penguin-logarithm.ts.net}\"\n  export TRITON_METRICS_PORT=\"${TRITON_METRICS_PORT:-8002}\"\n  export PROMETHEUS_HOST=\"${PROMETHEUS_HOST:-0.0.0.0}\"\n  export PROMETHEUS_PORT=\"${PROMETHEUS_PORT:-9090}\"\n  export GF_SERVER_HTTP_ADDR=\"${GF_SERVER_HTTP_ADDR:-0.0.0.0}\"\n  export GF_SERVER_HTTP_PORT=\"${GF_SERVER_HTTP_PORT:-3000}\"\n  export GF_SECURITY_ADMIN_PASSWORD=\"${GF_SECURITY_ADMIN_PASSWORD:-admin}\"\n\n  # ── Early guard ──\n  if [ -z \"$FLOX_ENV_CACHE\" ]; then\n    echo \"ERROR: FLOX_ENV_CACHE is not set. Cannot configure environment.\"\n    return 1\n  fi\n\n  # ── RESET support (wipe cache for clean regeneration) ─────────────\n  if [ \"${RESET:-0}\" = \"1\" ]; then\n    echo \":: RESET=1 — wiping cached configs and data...\"\n    echo \":: WARNING: If services are running, restart them after activation\"\n    rm -rf \"$FLOX_ENV_CACHE/grafana\" \"$FLOX_ENV_CACHE/prometheus\" \"$FLOX_ENV_CACHE/prometheus.yml\"\n  fi\n\n  # ── Modular setup functions ──\n\n  setup_directories() {\n    mkdir -p \"$FLOX_ENV_CACHE/grafana/data/log\" \\\n             \"$FLOX_ENV_CACHE/grafana/provisioning/datasources\" \\\n             \"$FLOX_ENV_CACHE/grafana/provisioning/dashboards\" \\\n             \"$FLOX_ENV_CACHE/grafana/dashboards\" \\\n             \"$FLOX_ENV_CACHE/grafana/plugins\" \\\n             \"$FLOX_ENV_CACHE/prometheus/data\" \\\n      || { echo \"ERROR: Failed to create cache directories\"; return 1; }\n  }\n\n  export_grafana_paths() {\n    export GF_PATHS_PROVISIONING=\"$FLOX_ENV_CACHE/grafana/provisioning\"\n    export GF_PATHS_DATA=\"$FLOX_ENV_CACHE/grafana/data\"\n    export GF_PATHS_LOGS=\"$FLOX_ENV_CACHE/grafana/data/log\"\n    export GF_PATHS_PLUGINS=\"$FLOX_ENV_CACHE/grafana/plugins\"\n    export GRAFANA_DASHBOARDS_DIR=\"$FLOX_ENV_CACHE/grafana/dashboards\"\n    export GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=\"$FLOX_ENV_CACHE/grafana/dashboards/triton.json\"\n  }\n\n  generate_grafana_config() {\n    # grafana.ini — always regenerated (no user-editable state)\n    # Password is read by Grafana from GF_SECURITY_ADMIN_PASSWORD env var\n    cat > \"$FLOX_ENV_CACHE/grafana/grafana.ini\" <<'GRAFANA_INI'\n[analytics]\nreporting_enabled = false\ncheck_for_updates = false\ncheck_for_plugin_updates = false\n\n[auth.anonymous]\nenabled = true\norg_role = Viewer\n\n[security]\nadmin_user = admin\nGRAFANA_INI\n\n    # Datasource provisioning — always regenerated (depends on PROMETHEUS vars)\n    cat > \"$FLOX_ENV_CACHE/grafana/provisioning/datasources/prometheus.yaml\" <<DATASOURCE\napiVersion: 1\ndatasources:\n  - name: Prometheus\n    uid: Prometheus\n    type: prometheus\n    access: proxy\n    url: http://${PROMETHEUS_HOST}:${PROMETHEUS_PORT}\n    isDefault: true\n    editable: true\nDATASOURCE\n\n    # Dashboard provider — always regenerated\n    cat > \"$FLOX_ENV_CACHE/grafana/provisioning/dashboards/dashboard.yaml\" <<DASHPROV\napiVersion: 1\nproviders:\n  - name: default\n    orgId: 1\n    folder: \"\"\n    type: file\n    disableDeletion: false\n    updateIntervalSeconds: 10\n    allowUiUpdates: true\n    options:\n      path: ${GRAFANA_DASHBOARDS_DIR}\n      foldersFromFilesStructure: false\nDASHPROV\n\n    # Dashboard JSON — guarded (preserves user edits, no variable dependencies)\n    if [ ! -f \"$FLOX_ENV_CACHE/grafana/dashboards/triton.json\" ]; then\n      echo \":: Seeding triton.json dashboard\"\n      cat > \"$FLOX_ENV_CACHE/grafana/dashboards/triton.json\" <<'DASHBOARD_STUB'\n{\n  \"annotations\": {\n    \"list\": [\n      {\n        \"builtIn\": 1,\n        \"datasource\": { \"type\": \"grafana\", \"uid\": \"-- Grafana --\" },\n        \"enable\": true,\n        \"hide\": true,\n        \"iconColor\": \"rgba(0, 211, 255, 1)\",\n        \"name\": \"Annotations & Alerts\",\n        \"target\": { \"limit\": 100, \"matchAny\": false, \"tags\": [], \"type\": \"dashboard\" },\n        \"type\": \"dashboard\"\n      }\n    ]\n  },\n  \"description\": \"Monitoring NVIDIA Triton Inference Server\",\n  \"editable\": true,\n  \"fiscalYearStartMonth\": 0,\n  \"graphTooltip\": 0,\n  \"id\": null,\n  \"links\": [],\n  \"liveNow\": false,\n  \"panels\": [\n    {\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n      \"description\": \"Inferences per second by model\",\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"color\": { \"mode\": \"palette-classic\" },\n          \"custom\": { \"axisCenteredZero\": false, \"axisColorMode\": \"text\", \"axisLabel\": \"\", \"axisPlacement\": \"auto\", \"barAlignment\": 0, \"drawStyle\": \"line\", \"fillOpacity\": 0, \"gradientMode\": \"none\", \"hideFrom\": { \"legend\": false, \"tooltip\": false, \"viz\": false }, \"insertNulls\": false, \"lineInterpolation\": \"linear\", \"lineWidth\": 1, \"pointSize\": 5, \"scaleDistribution\": { \"type\": \"linear\" }, \"showPoints\": \"auto\", \"spanNulls\": false, \"stacking\": { \"group\": \"A\", \"mode\": \"none\" }, \"thresholdsStyle\": { \"mode\": \"off\" } },\n          \"mappings\": [],\n          \"thresholds\": { \"mode\": \"absolute\", \"steps\": [ { \"color\": \"green\", \"value\": null }, { \"color\": \"red\", \"value\": 80 } ] },\n          \"unit\": \"ops\"\n        },\n        \"overrides\": []\n      },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 0, \"y\": 0 },\n      \"id\": 1,\n      \"options\": { \"legend\": { \"calcs\": [], \"displayMode\": \"list\", \"placement\": \"bottom\", \"showLegend\": true }, \"tooltip\": { \"mode\": \"single\", \"sort\": \"none\" } },\n      \"targets\": [ { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"rate(nv_inference_count{model=\\\"$model\\\"}[$__rate_interval])\", \"instant\": false, \"legendFormat\": \"{{model}} (v{{version}})\", \"range\": true, \"refId\": \"A\" } ],\n      \"title\": \"Inference Throughput\",\n      \"type\": \"timeseries\"\n    },\n    {\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n      \"description\": \"Successful inference requests per minute\",\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"color\": { \"mode\": \"palette-classic\" },\n          \"custom\": { \"axisCenteredZero\": false, \"axisColorMode\": \"text\", \"axisLabel\": \"\", \"axisPlacement\": \"auto\", \"barAlignment\": 0, \"drawStyle\": \"line\", \"fillOpacity\": 0, \"gradientMode\": \"none\", \"hideFrom\": { \"legend\": false, \"tooltip\": false, \"viz\": false }, \"insertNulls\": false, \"lineInterpolation\": \"linear\", \"lineWidth\": 1, \"pointSize\": 5, \"scaleDistribution\": { \"type\": \"linear\" }, \"showPoints\": \"auto\", \"spanNulls\": false, \"stacking\": { \"group\": \"A\", \"mode\": \"none\" }, \"thresholdsStyle\": { \"mode\": \"off\" } },\n          \"mappings\": [],\n          \"thresholds\": { \"mode\": \"absolute\", \"steps\": [ { \"color\": \"green\", \"value\": null }, { \"color\": \"red\", \"value\": 80 } ] },\n          \"unit\": \"req/min\"\n        },\n        \"overrides\": []\n      },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 12, \"y\": 0 },\n      \"id\": 2,\n      \"options\": { \"legend\": { \"calcs\": [], \"displayMode\": \"list\", \"placement\": \"bottom\", \"showLegend\": true }, \"tooltip\": { \"mode\": \"single\", \"sort\": \"none\" } },\n      \"targets\": [\n        { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"increase(nv_inference_request_success{model=\\\"$model\\\"}[1m])\", \"instant\": false, \"legendFormat\": \"Success/min ({{model}})\", \"range\": true, \"refId\": \"A\" },\n        { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"increase(nv_inference_request_failure{model=\\\"$model\\\"}[1m])\", \"hide\": false, \"instant\": false, \"legendFormat\": \"Failure/min ({{model}})\", \"range\": true, \"refId\": \"B\" }\n      ],\n      \"title\": \"Request Success / Failure Rate\",\n      \"type\": \"timeseries\"\n    },\n    {\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n      \"description\": \"Average end-to-end request latency (queue + compute) in milliseconds\",\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"color\": { \"mode\": \"palette-classic\" },\n          \"custom\": { \"axisCenteredZero\": false, \"axisColorMode\": \"text\", \"axisLabel\": \"\", \"axisPlacement\": \"auto\", \"barAlignment\": 0, \"drawStyle\": \"line\", \"fillOpacity\": 0, \"gradientMode\": \"none\", \"hideFrom\": { \"legend\": false, \"tooltip\": false, \"viz\": false }, \"insertNulls\": false, \"lineInterpolation\": \"linear\", \"lineWidth\": 1, \"pointSize\": 5, \"scaleDistribution\": { \"type\": \"linear\" }, \"showPoints\": \"auto\", \"spanNulls\": false, \"stacking\": { \"group\": \"A\", \"mode\": \"none\" }, \"thresholdsStyle\": { \"mode\": \"off\" } },\n          \"mappings\": [],\n          \"thresholds\": { \"mode\": \"absolute\", \"steps\": [ { \"color\": \"green\", \"value\": null }, { \"color\": \"red\", \"value\": 80 } ] },\n          \"unit\": \"ms\"\n        },\n        \"overrides\": []\n      },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 0, \"y\": 8 },\n      \"id\": 3,\n      \"options\": { \"legend\": { \"calcs\": [], \"displayMode\": \"list\", \"placement\": \"bottom\", \"showLegend\": true }, \"tooltip\": { \"mode\": \"single\", \"sort\": \"none\" } },\n      \"targets\": [ { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"rate(nv_inference_request_duration_us{model=\\\"$model\\\"}[$__rate_interval]) / rate(nv_inference_request_success{model=\\\"$model\\\"}[$__rate_interval]) / 1000\", \"instant\": false, \"legendFormat\": \"Avg Request Latency ({{model}})\", \"range\": true, \"refId\": \"A\" } ],\n      \"title\": \"Average Request Latency\",\n      \"type\": \"timeseries\"\n    },\n    {\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n      \"description\": \"Average time requests spend in queue before execution (milliseconds)\",\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"color\": { \"mode\": \"palette-classic\" },\n          \"custom\": { \"axisCenteredZero\": false, \"axisColorMode\": \"text\", \"axisLabel\": \"\", \"axisPlacement\": \"auto\", \"barAlignment\": 0, \"drawStyle\": \"line\", \"fillOpacity\": 0, \"gradientMode\": \"none\", \"hideFrom\": { \"legend\": false, \"tooltip\": false, \"viz\": false }, \"insertNulls\": false, \"lineInterpolation\": \"linear\", \"lineWidth\": 1, \"pointSize\": 5, \"scaleDistribution\": { \"type\": \"linear\" }, \"showPoints\": \"auto\", \"spanNulls\": false, \"stacking\": { \"group\": \"A\", \"mode\": \"none\" }, \"thresholdsStyle\": { \"mode\": \"off\" } },\n          \"mappings\": [],\n          \"thresholds\": { \"mode\": \"absolute\", \"steps\": [ { \"color\": \"green\", \"value\": null }, { \"color\": \"red\", \"value\": 80 } ] },\n          \"unit\": \"ms\"\n        },\n        \"overrides\": []\n      },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 12, \"y\": 8 },\n      \"id\": 4,\n      \"options\": { \"legend\": { \"calcs\": [], \"displayMode\": \"list\", \"placement\": \"bottom\", \"showLegend\": true }, \"tooltip\": { \"mode\": \"single\", \"sort\": \"none\" } },\n      \"targets\": [ { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"rate(nv_inference_queue_duration_us{model=\\\"$model\\\"}[$__rate_interval]) / rate(nv_inference_request_success{model=\\\"$model\\\"}[$__rate_interval]) / 1000\", \"instant\": false, \"legendFormat\": \"Avg Queue Time ({{model}})\", \"range\": true, \"refId\": \"A\" } ],\n      \"title\": \"Average Queue Time\",\n      \"type\": \"timeseries\"\n    },\n    {\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n      \"description\": \"Breakdown of compute time: input processing, inference, and output processing (milliseconds)\",\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"color\": { \"mode\": \"palette-classic\" },\n          \"custom\": { \"axisCenteredZero\": false, \"axisColorMode\": \"text\", \"axisLabel\": \"\", \"axisPlacement\": \"auto\", \"barAlignment\": 0, \"drawStyle\": \"line\", \"fillOpacity\": 10, \"gradientMode\": \"none\", \"hideFrom\": { \"legend\": false, \"tooltip\": false, \"viz\": false }, \"insertNulls\": false, \"lineInterpolation\": \"linear\", \"lineWidth\": 1, \"pointSize\": 5, \"scaleDistribution\": { \"type\": \"linear\" }, \"showPoints\": \"auto\", \"spanNulls\": false, \"stacking\": { \"group\": \"A\", \"mode\": \"normal\" }, \"thresholdsStyle\": { \"mode\": \"off\" } },\n          \"mappings\": [],\n          \"thresholds\": { \"mode\": \"absolute\", \"steps\": [ { \"color\": \"green\", \"value\": null }, { \"color\": \"red\", \"value\": 80 } ] },\n          \"unit\": \"ms\"\n        },\n        \"overrides\": []\n      },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 0, \"y\": 16 },\n      \"id\": 5,\n      \"options\": { \"legend\": { \"calcs\": [], \"displayMode\": \"list\", \"placement\": \"bottom\", \"showLegend\": true }, \"tooltip\": { \"mode\": \"single\", \"sort\": \"none\" } },\n      \"targets\": [\n        { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"rate(nv_inference_compute_input_duration_us{model=\\\"$model\\\"}[$__rate_interval]) / rate(nv_inference_exec_count{model=\\\"$model\\\"}[$__rate_interval]) / 1000\", \"instant\": false, \"legendFormat\": \"Compute Input ({{model}})\", \"range\": true, \"refId\": \"A\" },\n        { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"rate(nv_inference_compute_infer_duration_us{model=\\\"$model\\\"}[$__rate_interval]) / rate(nv_inference_exec_count{model=\\\"$model\\\"}[$__rate_interval]) / 1000\", \"hide\": false, \"instant\": false, \"legendFormat\": \"Compute Infer ({{model}})\", \"range\": true, \"refId\": \"B\" },\n        { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"rate(nv_inference_compute_output_duration_us{model=\\\"$model\\\"}[$__rate_interval]) / rate(nv_inference_exec_count{model=\\\"$model\\\"}[$__rate_interval]) / 1000\", \"hide\": false, \"instant\": false, \"legendFormat\": \"Compute Output ({{model}})\", \"range\": true, \"refId\": \"C\" }\n      ],\n      \"title\": \"Compute Time Breakdown\",\n      \"type\": \"timeseries\"\n    },\n    {\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n      \"description\": \"Number of inference requests waiting to be processed\",\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"color\": { \"mode\": \"palette-classic\" },\n          \"custom\": { \"axisCenteredZero\": false, \"axisColorMode\": \"text\", \"axisLabel\": \"\", \"axisPlacement\": \"auto\", \"barAlignment\": 0, \"drawStyle\": \"line\", \"fillOpacity\": 0, \"gradientMode\": \"none\", \"hideFrom\": { \"legend\": false, \"tooltip\": false, \"viz\": false }, \"insertNulls\": false, \"lineInterpolation\": \"linear\", \"lineWidth\": 1, \"pointSize\": 5, \"scaleDistribution\": { \"type\": \"linear\" }, \"showPoints\": \"auto\", \"spanNulls\": false, \"stacking\": { \"group\": \"A\", \"mode\": \"none\" }, \"thresholdsStyle\": { \"mode\": \"off\" } },\n          \"mappings\": [],\n          \"thresholds\": { \"mode\": \"absolute\", \"steps\": [ { \"color\": \"green\", \"value\": null }, { \"color\": \"yellow\", \"value\": 10 }, { \"color\": \"red\", \"value\": 50 } ] },\n          \"unit\": \"none\"\n        },\n        \"overrides\": []\n      },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 12, \"y\": 16 },\n      \"id\": 6,\n      \"options\": { \"legend\": { \"calcs\": [], \"displayMode\": \"list\", \"placement\": \"bottom\", \"showLegend\": true }, \"tooltip\": { \"mode\": \"single\", \"sort\": \"none\" } },\n      \"targets\": [ { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"nv_inference_pending_request_count{model=\\\"$model\\\"}\", \"instant\": false, \"legendFormat\": \"Pending ({{model}})\", \"range\": true, \"refId\": \"A\" } ],\n      \"title\": \"Pending Requests\",\n      \"type\": \"timeseries\"\n    },\n    {\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n      \"description\": \"GPU utilization percentage across all GPUs\",\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"color\": { \"mode\": \"palette-classic\" },\n          \"custom\": { \"axisCenteredZero\": false, \"axisColorMode\": \"text\", \"axisLabel\": \"\", \"axisPlacement\": \"auto\", \"barAlignment\": 0, \"drawStyle\": \"line\", \"fillOpacity\": 10, \"gradientMode\": \"none\", \"hideFrom\": { \"legend\": false, \"tooltip\": false, \"viz\": false }, \"insertNulls\": false, \"lineInterpolation\": \"linear\", \"lineWidth\": 1, \"pointSize\": 5, \"scaleDistribution\": { \"type\": \"linear\" }, \"showPoints\": \"auto\", \"spanNulls\": false, \"stacking\": { \"group\": \"A\", \"mode\": \"none\" }, \"thresholdsStyle\": { \"mode\": \"off\" } },\n          \"mappings\": [],\n          \"max\": 1, \"min\": 0,\n          \"thresholds\": { \"mode\": \"absolute\", \"steps\": [ { \"color\": \"green\", \"value\": null }, { \"color\": \"red\", \"value\": 0.9 } ] },\n          \"unit\": \"percentunit\"\n        },\n        \"overrides\": []\n      },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 0, \"y\": 24 },\n      \"id\": 7,\n      \"options\": { \"legend\": { \"calcs\": [], \"displayMode\": \"list\", \"placement\": \"bottom\", \"showLegend\": true }, \"tooltip\": { \"mode\": \"single\", \"sort\": \"none\" } },\n      \"targets\": [ { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"nv_gpu_utilization\", \"instant\": false, \"legendFormat\": \"GPU {{gpu_uuid}}\", \"range\": true, \"refId\": \"A\" } ],\n      \"title\": \"GPU Utilization\",\n      \"type\": \"timeseries\"\n    },\n    {\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n      \"description\": \"GPU memory usage as a percentage of total available memory\",\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"color\": { \"mode\": \"palette-classic\" },\n          \"custom\": { \"axisCenteredZero\": false, \"axisColorMode\": \"text\", \"axisLabel\": \"\", \"axisPlacement\": \"auto\", \"barAlignment\": 0, \"drawStyle\": \"line\", \"fillOpacity\": 10, \"gradientMode\": \"none\", \"hideFrom\": { \"legend\": false, \"tooltip\": false, \"viz\": false }, \"insertNulls\": false, \"lineInterpolation\": \"linear\", \"lineWidth\": 1, \"pointSize\": 5, \"scaleDistribution\": { \"type\": \"linear\" }, \"showPoints\": \"auto\", \"spanNulls\": false, \"stacking\": { \"group\": \"A\", \"mode\": \"none\" }, \"thresholdsStyle\": { \"mode\": \"off\" } },\n          \"mappings\": [],\n          \"max\": 1, \"min\": 0,\n          \"thresholds\": { \"mode\": \"absolute\", \"steps\": [ { \"color\": \"green\", \"value\": null }, { \"color\": \"red\", \"value\": 0.9 } ] },\n          \"unit\": \"percentunit\"\n        },\n        \"overrides\": []\n      },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 12, \"y\": 24 },\n      \"id\": 8,\n      \"options\": { \"legend\": { \"calcs\": [], \"displayMode\": \"list\", \"placement\": \"bottom\", \"showLegend\": true }, \"tooltip\": { \"mode\": \"single\", \"sort\": \"none\" } },\n      \"targets\": [ { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"nv_gpu_memory_used_bytes / nv_gpu_memory_total_bytes\", \"instant\": false, \"legendFormat\": \"GPU {{gpu_uuid}}\", \"range\": true, \"refId\": \"A\" } ],\n      \"title\": \"GPU Memory Usage\",\n      \"type\": \"timeseries\"\n    },\n    {\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n      \"description\": \"GPU power draw in watts versus the power limit\",\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"color\": { \"mode\": \"palette-classic\" },\n          \"custom\": { \"axisCenteredZero\": false, \"axisColorMode\": \"text\", \"axisLabel\": \"\", \"axisPlacement\": \"auto\", \"barAlignment\": 0, \"drawStyle\": \"line\", \"fillOpacity\": 0, \"gradientMode\": \"none\", \"hideFrom\": { \"legend\": false, \"tooltip\": false, \"viz\": false }, \"insertNulls\": false, \"lineInterpolation\": \"linear\", \"lineWidth\": 1, \"pointSize\": 5, \"scaleDistribution\": { \"type\": \"linear\" }, \"showPoints\": \"auto\", \"spanNulls\": false, \"stacking\": { \"group\": \"A\", \"mode\": \"none\" }, \"thresholdsStyle\": { \"mode\": \"off\" } },\n          \"mappings\": [],\n          \"thresholds\": { \"mode\": \"absolute\", \"steps\": [ { \"color\": \"green\", \"value\": null }, { \"color\": \"red\", \"value\": 80 } ] },\n          \"unit\": \"watt\"\n        },\n        \"overrides\": []\n      },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 0, \"y\": 32 },\n      \"id\": 9,\n      \"options\": { \"legend\": { \"calcs\": [], \"displayMode\": \"list\", \"placement\": \"bottom\", \"showLegend\": true }, \"tooltip\": { \"mode\": \"single\", \"sort\": \"none\" } },\n      \"targets\": [\n        { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"nv_gpu_power_usage\", \"instant\": false, \"legendFormat\": \"Power Usage (GPU {{gpu_uuid}})\", \"range\": true, \"refId\": \"A\" },\n        { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"nv_gpu_power_limit\", \"hide\": false, \"instant\": false, \"legendFormat\": \"Power Limit (GPU {{gpu_uuid}})\", \"range\": true, \"refId\": \"B\" }\n      ],\n      \"title\": \"GPU Power\",\n      \"type\": \"timeseries\"\n    },\n    {\n      \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n      \"description\": \"Cumulative inference execution count by model\",\n      \"fieldConfig\": {\n        \"defaults\": {\n          \"color\": { \"mode\": \"palette-classic\" },\n          \"custom\": { \"axisCenteredZero\": false, \"axisColorMode\": \"text\", \"axisLabel\": \"\", \"axisPlacement\": \"auto\", \"barAlignment\": 0, \"drawStyle\": \"line\", \"fillOpacity\": 0, \"gradientMode\": \"none\", \"hideFrom\": { \"legend\": false, \"tooltip\": false, \"viz\": false }, \"insertNulls\": false, \"lineInterpolation\": \"linear\", \"lineWidth\": 1, \"pointSize\": 5, \"scaleDistribution\": { \"type\": \"linear\" }, \"showPoints\": \"auto\", \"spanNulls\": false, \"stacking\": { \"group\": \"A\", \"mode\": \"none\" }, \"thresholdsStyle\": { \"mode\": \"off\" } },\n          \"mappings\": [],\n          \"thresholds\": { \"mode\": \"absolute\", \"steps\": [ { \"color\": \"green\", \"value\": null }, { \"color\": \"red\", \"value\": 80 } ] },\n          \"unit\": \"short\"\n        },\n        \"overrides\": []\n      },\n      \"gridPos\": { \"h\": 8, \"w\": 12, \"x\": 12, \"y\": 32 },\n      \"id\": 10,\n      \"options\": { \"legend\": { \"calcs\": [], \"displayMode\": \"list\", \"placement\": \"bottom\", \"showLegend\": true }, \"tooltip\": { \"mode\": \"single\", \"sort\": \"none\" } },\n      \"targets\": [ { \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" }, \"editorMode\": \"code\", \"expr\": \"nv_inference_exec_count{model=\\\"$model\\\"}\", \"instant\": false, \"legendFormat\": \"Exec Count ({{model}} v{{version}})\", \"range\": true, \"refId\": \"A\" } ],\n      \"title\": \"Cumulative Inference Executions\",\n      \"type\": \"timeseries\"\n    }\n  ],\n  \"refresh\": \"\",\n  \"schemaVersion\": 38,\n  \"style\": \"dark\",\n  \"tags\": [],\n  \"templating\": {\n    \"list\": [\n      {\n        \"current\": { \"selected\": false, \"text\": \"\", \"value\": \"\" },\n        \"datasource\": { \"type\": \"prometheus\", \"uid\": \"Prometheus\" },\n        \"definition\": \"label_values(model)\",\n        \"hide\": 0,\n        \"includeAll\": false,\n        \"label\": \"model\",\n        \"multi\": false,\n        \"name\": \"model\",\n        \"options\": [],\n        \"query\": { \"query\": \"label_values(model)\", \"refId\": \"StandardVariableQuery\" },\n        \"refresh\": 1,\n        \"regex\": \"\",\n        \"skipUrlSync\": false,\n        \"sort\": 0,\n        \"type\": \"query\"\n      }\n    ]\n  },\n  \"time\": { \"from\": \"now-30m\", \"to\": \"now\" },\n  \"timepicker\": {},\n  \"timezone\": \"\",\n  \"title\": \"Triton Inference Server\",\n  \"uid\": \"triton-inference-server\",\n  \"version\": 1,\n  \"weekStart\": \"\"\n}\nDASHBOARD_STUB\n    fi\n  }\n\n  generate_prometheus_config() {\n    cat > \"$FLOX_ENV_CACHE/prometheus.yml\" <<PROMCFG\nglobal:\n  scrape_interval: 15s\n  evaluation_interval: 15s\n\nscrape_configs:\n  - job_name: \"triton\"\n    metrics_path: \"/metrics\"\n    static_configs:\n      - targets: [\"${TRITON_HOST}:${TRITON_METRICS_PORT}\"]\nPROMCFG\n  }\n\n  print_banner() {\n    echo \"\"\n    echo \"  triton-monitoring\"\n    echo \"  ────────────────────────────────────────\"\n    echo \"  Prometheus : http://localhost:${PROMETHEUS_PORT}\"\n    echo \"  Grafana    : http://localhost:${GF_SERVER_HTTP_PORT}\"\n    echo \"  Scraping   : ${TRITON_HOST}:${TRITON_METRICS_PORT}\"\n    echo \"\"\n    echo \"  Start services : flox services start\"\n    echo \"  Check status   : flox services status\"\n    echo \"\"\n  }\n\n  main() {\n    setup_directories || return 1\n    export_grafana_paths\n    generate_grafana_config\n    generate_prometheus_config\n    print_banner\n    cd \"$FLOX_ENV_PROJECT\"\n  }\n\n  main\n"
+    },
+    "options": {},
+    "services": {
+      "grafana": {
+        "command": "  GRAFANA_HOMEPATH=\"$(dirname \"$(dirname \"$(command -v grafana)\")\")/share/grafana\"\n  exec grafana server \\\n    --homepath=\"$GRAFANA_HOMEPATH\" \\\n    --config=\"$FLOX_ENV_CACHE/grafana/grafana.ini\"\n"
+      },
+      "prometheus": {
+        "command": "  exec prometheus \\\n    --config.file=\"$FLOX_ENV_CACHE/prometheus.yml\" \\\n    --storage.tsdb.path=\"$FLOX_ENV_CACHE/prometheus/data\" \\\n    --web.listen-address=\"${PROMETHEUS_HOST}:${PROMETHEUS_PORT}\"\n"
+      }
+    }
+  },
+  "packages": [
+    {
+      "attr_path": "curl",
+      "broken": false,
+      "derivation": "/nix/store/wvl7hqcz6qzm3898h5m9k21s1llym462-curl-8.18.0.drv",
+      "description": "Command line tool for transferring files with URL syntax",
+      "install_id": "curl",
+      "license": "curl",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "curl-8.18.0",
+      "pname": "curl",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T04:46:02.030715Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "8.18.0",
+      "outputs_to_install": [
+        "bin",
+        "man"
+      ],
+      "outputs": {
+        "bin": "/nix/store/p8kxfnihxlh5yww8q3lhl79l2hjpgkia-curl-8.18.0-bin",
+        "dev": "/nix/store/fvbxx52pb9ysccni2l4x2qxcjc18java-curl-8.18.0-dev",
+        "devdoc": "/nix/store/443kr90fa3bm3bnw1b1k8b7fq0gqls4x-curl-8.18.0-devdoc",
+        "man": "/nix/store/nd89abc0mnjp36izxbqg75134gqg80rz-curl-8.18.0-man",
+        "out": "/nix/store/720lfjb95xm6bpv2jp52pd393as7c9qx-curl-8.18.0"
+      },
+      "system": "aarch64-darwin",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "curl",
+      "broken": false,
+      "derivation": "/nix/store/znw6g6hn63d1a6j5pwd02cb45r3g83zy-curl-8.18.0.drv",
+      "description": "Command line tool for transferring files with URL syntax",
+      "install_id": "curl",
+      "license": "curl",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "curl-8.18.0",
+      "pname": "curl",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T05:24:01.603294Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "8.18.0",
+      "outputs_to_install": [
+        "bin",
+        "bin",
+        "man",
+        "man"
+      ],
+      "outputs": {
+        "bin": "/nix/store/prc6siw40hnjbc201cds2jd7cn7ibpq3-curl-8.18.0-bin",
+        "debug": "/nix/store/gl8k4f3iigz9f4660h08ck8lnbjklf93-curl-8.18.0-debug",
+        "dev": "/nix/store/m01lq6jhxj71h71f3ywnvv0fknjh9402-curl-8.18.0-dev",
+        "devdoc": "/nix/store/d3hgm17n6lxv7lr39r4320xfsp2sjpjs-curl-8.18.0-devdoc",
+        "man": "/nix/store/fzs1dnalcjamwakdzvvy2v4a6sbmjbn7-curl-8.18.0-man",
+        "out": "/nix/store/ibgp7n0ap1zfvfda87kq04qx8n3m1w9y-curl-8.18.0"
+      },
+      "system": "aarch64-linux",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "curl",
+      "broken": false,
+      "derivation": "/nix/store/602mkdpx5vcpzclxk28x3cb28cl1h25n-curl-8.18.0.drv",
+      "description": "Command line tool for transferring files with URL syntax",
+      "install_id": "curl",
+      "license": "curl",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "curl-8.18.0",
+      "pname": "curl",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T06:09:08.610366Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "8.18.0",
+      "outputs_to_install": [
+        "bin",
+        "man"
+      ],
+      "outputs": {
+        "bin": "/nix/store/l4zjs5q4kp09qx7l9kjm44njnjdqz1nc-curl-8.18.0-bin",
+        "dev": "/nix/store/z9p4mip0pp3f7a3f4zway65karvv3dxl-curl-8.18.0-dev",
+        "devdoc": "/nix/store/qbjdy1ajks397wg8zih0pxf1yn058cx0-curl-8.18.0-devdoc",
+        "man": "/nix/store/slyhki7625n2jfb5mbk625a0m245g3ir-curl-8.18.0-man",
+        "out": "/nix/store/a1s45lwdrkqdg7i54367ha5qj06s3hy2-curl-8.18.0"
+      },
+      "system": "x86_64-darwin",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "curl",
+      "broken": false,
+      "derivation": "/nix/store/x7hls4932gggjg59r8950nksz2an5fvl-curl-8.18.0.drv",
+      "description": "Command line tool for transferring files with URL syntax",
+      "install_id": "curl",
+      "license": "curl",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "curl-8.18.0",
+      "pname": "curl",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T07:00:10.311891Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "8.18.0",
+      "outputs_to_install": [
+        "bin",
+        "bin",
+        "man",
+        "man"
+      ],
+      "outputs": {
+        "bin": "/nix/store/50bwm2f9bzx1vn4fbn2azgx76pqngzc2-curl-8.18.0-bin",
+        "debug": "/nix/store/pb149k0z749g8pqfwl0my7kkyrvpbsdm-curl-8.18.0-debug",
+        "dev": "/nix/store/mxylb81fv1n7skrdlrxnpbzf344mkhy4-curl-8.18.0-dev",
+        "devdoc": "/nix/store/jq23gszsik1dhdznp09rydaw4cbvbqav-curl-8.18.0-devdoc",
+        "man": "/nix/store/skq7kivsvp0g5c1jpk1qan8mmy2virvz-curl-8.18.0-man",
+        "out": "/nix/store/i59cbsr9zwy57hp41pa3wg1cbzm0yjpr-curl-8.18.0"
+      },
+      "system": "x86_64-linux",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "grafana",
+      "broken": false,
+      "derivation": "/nix/store/r6yra7mm3dwg481y12l7384vgjankd3y-grafana-12.3.3.drv",
+      "description": "Gorgeous metric viz, dashboards & editors for Graphite, InfluxDB & OpenTSDB",
+      "install_id": "grafana",
+      "license": "AGPL-3.0-only",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "grafana-12.3.3",
+      "pname": "grafana",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T04:46:03.063532Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "12.3.3",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "out": "/nix/store/qi11hac49rnjndlf8cm9hrc0lyfbkb5k-grafana-12.3.3"
+      },
+      "system": "aarch64-darwin",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "grafana",
+      "broken": false,
+      "derivation": "/nix/store/7vw9jaz2warvaq1j7bixda6b4jhyl4fq-grafana-12.3.3.drv",
+      "description": "Gorgeous metric viz, dashboards & editors for Graphite, InfluxDB & OpenTSDB",
+      "install_id": "grafana",
+      "license": "AGPL-3.0-only",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "grafana-12.3.3",
+      "pname": "grafana",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T05:24:03.475838Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "12.3.3",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "out": "/nix/store/vah06scyw6p495xnnx8pk2h8z6bd89hh-grafana-12.3.3"
+      },
+      "system": "aarch64-linux",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "grafana",
+      "broken": false,
+      "derivation": "/nix/store/4sxqnjq4a71pi0zsvk1x6f587wh8d58l-grafana-12.3.3.drv",
+      "description": "Gorgeous metric viz, dashboards & editors for Graphite, InfluxDB & OpenTSDB",
+      "install_id": "grafana",
+      "license": "AGPL-3.0-only",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "grafana-12.3.3",
+      "pname": "grafana",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T06:09:09.640278Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "12.3.3",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "out": "/nix/store/54c6lz83x98wlbb1awpdd7p4archh8xn-grafana-12.3.3"
+      },
+      "system": "x86_64-darwin",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "grafana",
+      "broken": false,
+      "derivation": "/nix/store/qy0rfhi4zycvknx0rrd983l5xhsv8cjq-grafana-12.3.3.drv",
+      "description": "Gorgeous metric viz, dashboards & editors for Graphite, InfluxDB & OpenTSDB",
+      "install_id": "grafana",
+      "license": "AGPL-3.0-only",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "grafana-12.3.3",
+      "pname": "grafana",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T07:00:12.469888Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "12.3.3",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "out": "/nix/store/hd4d675rx9538l8fwfxa018kdlqmfnqp-grafana-12.3.3"
+      },
+      "system": "x86_64-linux",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "jq",
+      "broken": false,
+      "derivation": "/nix/store/9qi9isklznqzi3cngpyyvr6gqjp5s97g-jq-1.8.1.drv",
+      "description": "Lightweight and flexible command-line JSON processor",
+      "install_id": "jq",
+      "license": "MIT",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "jq-1.8.1",
+      "pname": "jq",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T04:46:18.417970Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "1.8.1",
+      "outputs_to_install": [
+        "bin",
+        "man"
+      ],
+      "outputs": {
+        "bin": "/nix/store/qclllhrddhsqs87zrjhb0rikj9vh382g-jq-1.8.1-bin",
+        "dev": "/nix/store/2hj3wiwnf5yjp0n176wgyd9f0ln11zhz-jq-1.8.1-dev",
+        "doc": "/nix/store/im47zqjcdg2bhx97fkwvx7p1yzi098hz-jq-1.8.1-doc",
+        "man": "/nix/store/fw0rb615pja12zpdqdn4w8bxvb310pf9-jq-1.8.1-man",
+        "out": "/nix/store/w513pwkks3lw9ligjigpqniqj3dbipsl-jq-1.8.1"
+      },
+      "system": "aarch64-darwin",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "jq",
+      "broken": false,
+      "derivation": "/nix/store/vnhc12p5h912mimz152dxmpi81apbhzs-jq-1.8.1.drv",
+      "description": "Lightweight and flexible command-line JSON processor",
+      "install_id": "jq",
+      "license": "MIT",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "jq-1.8.1",
+      "pname": "jq",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T05:24:21.740524Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "1.8.1",
+      "outputs_to_install": [
+        "bin",
+        "bin",
+        "man"
+      ],
+      "outputs": {
+        "bin": "/nix/store/bnsyxn71xzc4nd86k6j25wmzncir628l-jq-1.8.1-bin",
+        "dev": "/nix/store/3iy3f3m2ikjsw8bmx7485flysxj1vgk7-jq-1.8.1-dev",
+        "doc": "/nix/store/rdp9243l8x6pqmcrz99nwa4kf25km9w7-jq-1.8.1-doc",
+        "man": "/nix/store/bl1f8rn2amdw86y6zyxybpz0g9bkd4yw-jq-1.8.1-man",
+        "out": "/nix/store/zglcyjcxpsnqq4ip8w2myqmlv08641b0-jq-1.8.1"
+      },
+      "system": "aarch64-linux",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "jq",
+      "broken": false,
+      "derivation": "/nix/store/8c9yfabhfb7401d6djaw9q4cs94mlr3c-jq-1.8.1.drv",
+      "description": "Lightweight and flexible command-line JSON processor",
+      "install_id": "jq",
+      "license": "MIT",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "jq-1.8.1",
+      "pname": "jq",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T06:09:24.615836Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "1.8.1",
+      "outputs_to_install": [
+        "bin",
+        "man"
+      ],
+      "outputs": {
+        "bin": "/nix/store/silqkfms6xjsaq0w3m0g6ygl4zj9992c-jq-1.8.1-bin",
+        "dev": "/nix/store/504ml9mmnn1b1y50i6dd13kbadg4kwj9-jq-1.8.1-dev",
+        "doc": "/nix/store/yqm1xgg9ivm1jlkn2x0bwyc3l499cw4i-jq-1.8.1-doc",
+        "man": "/nix/store/034cqaasry6lv5nc3nkngp2p1ww3rib6-jq-1.8.1-man",
+        "out": "/nix/store/hjc1gxah0mlc523mr4h9mxwzk7nx96hq-jq-1.8.1"
+      },
+      "system": "x86_64-darwin",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "jq",
+      "broken": false,
+      "derivation": "/nix/store/s6gwsi3f47wxr7a30q668kcfpckznkxn-jq-1.8.1.drv",
+      "description": "Lightweight and flexible command-line JSON processor",
+      "install_id": "jq",
+      "license": "MIT",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "jq-1.8.1",
+      "pname": "jq",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T07:00:32.948620Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "1.8.1",
+      "outputs_to_install": [
+        "bin",
+        "bin",
+        "bin",
+        "man",
+        "man"
+      ],
+      "outputs": {
+        "bin": "/nix/store/jyi1vkcbaihqbfbra4qd0107sj1jhdk4-jq-1.8.1-bin",
+        "dev": "/nix/store/1m6s8nd3x7s7jddjdgydq10c5wj4dj4h-jq-1.8.1-dev",
+        "doc": "/nix/store/51isxd9mi828n238hj3572vmfx12msp1-jq-1.8.1-doc",
+        "man": "/nix/store/lqxm904bymdhvi8fc2l6gpj0n4wq33a8-jq-1.8.1-man",
+        "out": "/nix/store/70bwclvic12925zck7za5y9g761l9kkh-jq-1.8.1"
+      },
+      "system": "x86_64-linux",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "prometheus",
+      "broken": false,
+      "derivation": "/nix/store/bwwc42bwxwl7h930k8srxvcmb6x0mb55-prometheus-3.9.1.drv",
+      "description": "Service monitoring system and time series database",
+      "install_id": "prometheus",
+      "license": "Apache-2.0",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "prometheus-3.9.1",
+      "pname": "prometheus",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T04:46:41.212330Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "3.9.1",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "cli": "/nix/store/dlfljzibybg5z0p5xcprwfhhlczdmb03-prometheus-3.9.1-cli",
+        "doc": "/nix/store/432n4h3j9fl2ysmy51q53g3ff2pfdpks-prometheus-3.9.1-doc",
+        "out": "/nix/store/w79nycjq5ksy68wy9hzzkbdsyxzg88nc-prometheus-3.9.1"
+      },
+      "system": "aarch64-darwin",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "prometheus",
+      "broken": false,
+      "derivation": "/nix/store/kjqfkqvvg91vamiqq3wphwsaxg05v32g-prometheus-3.9.1.drv",
+      "description": "Service monitoring system and time series database",
+      "install_id": "prometheus",
+      "license": "Apache-2.0",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "prometheus-3.9.1",
+      "pname": "prometheus",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T05:24:57.674900Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "3.9.1",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "cli": "/nix/store/gwpyhr011yvadcq3jn064d9p0kwbgcq9-prometheus-3.9.1-cli",
+        "doc": "/nix/store/mc0km3h7x95lqr2wg5iv3v0mlx6ps6dv-prometheus-3.9.1-doc",
+        "out": "/nix/store/a534y43djc8syapnd15wwfppilj82kdg-prometheus-3.9.1"
+      },
+      "system": "aarch64-linux",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "prometheus",
+      "broken": false,
+      "derivation": "/nix/store/w9n8a2897lbb6mk9f1ik62a01wzq04hx-prometheus-3.9.1.drv",
+      "description": "Service monitoring system and time series database",
+      "install_id": "prometheus",
+      "license": "Apache-2.0",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "prometheus-3.9.1",
+      "pname": "prometheus",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T06:09:47.094389Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "3.9.1",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "cli": "/nix/store/vnwpz0j491m10ia8351jhr632fsm7zq3-prometheus-3.9.1-cli",
+        "doc": "/nix/store/yw7zhbdzrmx8zdw5sb0wy3pw4f4g47ja-prometheus-3.9.1-doc",
+        "out": "/nix/store/7aq6p11kwv8mz399x4zyd42hqn34qdys-prometheus-3.9.1"
+      },
+      "system": "x86_64-darwin",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "prometheus",
+      "broken": false,
+      "derivation": "/nix/store/apbhhv0bsaqvg9azcan3f0z38ha5ypf2-prometheus-3.9.1.drv",
+      "description": "Service monitoring system and time series database",
+      "install_id": "prometheus",
+      "license": "Apache-2.0",
+      "locked_url": "https://github.com/flox/nixpkgs?rev=2fc6539b481e1d2569f25f8799236694180c0993",
+      "name": "prometheus-3.9.1",
+      "pname": "prometheus",
+      "rev": "2fc6539b481e1d2569f25f8799236694180c0993",
+      "rev_count": 953160,
+      "rev_date": "2026-02-23T12:05:20Z",
+      "scrape_date": "2026-02-25T07:01:13.567321Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "3.9.1",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "cli": "/nix/store/kq7w69l1fg049iay7acdfaydk8vmc7qy-prometheus-3.9.1-cli",
+        "doc": "/nix/store/sdk2dxjm1zyklwa7l0kaa6hdskr8w556-prometheus-3.9.1-doc",
+        "out": "/nix/store/kxhpynlhd8yd143p3mmzl52bjwf1f3b4-prometheus-3.9.1"
+      },
+      "system": "x86_64-linux",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "triton-flox-monitoring",
+      "broken": false,
+      "derivation": "/nix/store/6vw51dzc455qqa15vrfvkmhag72hnc71-triton-flox-monitoring-0.1.0.drv",
+      "description": "Monitoring stack configuration for NVIDIA Triton Inference Server (Prometheus + Grafana dashboards and configs)",
+      "install_id": "triton-monitoring",
+      "locked_url": "git@github.com:barstoolbluz/build-triton-flox-monitoring?rev=4932bd5658fa9ac2cb0a8c12189dc1008f2ee10a",
+      "name": "triton-flox-monitoring-0.1.0",
+      "pname": "triton-flox-monitoring",
+      "rev": "4932bd5658fa9ac2cb0a8c12189dc1008f2ee10a",
+      "rev_count": 2,
+      "rev_date": "2026-03-16T02:19:44Z",
+      "scrape_date": "2026-03-17T16:05:37.172901303Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "0.1.0",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "out": "/nix/store/ng7d86bg212756vlrmc8q8h0q9qc0wz9-triton-flox-monitoring-0.1.0"
+      },
+      "system": "aarch64-darwin",
+      "group": "toplevel",
+      "priority": 5
+    },
+    {
+      "attr_path": "triton-flox-monitoring",
+      "broken": false,
+      "derivation": "/nix/store/glxnmginm8j1m9agh8ghg47xyjjpq6f6-triton-flox-monitoring-0.1.0.drv",
+      "description": "Monitoring stack configuration for NVIDIA Triton Inference Server (Prometheus + Grafana dashboards and configs)",
+      "install_id": "triton-monitoring",
+      "locked_url": "git@github.com:barstoolbluz/build-triton-flox-monitoring.git?rev=4932bd5658fa9ac2cb0a8c12189dc1008f2ee10a",
+      "name": "triton-flox-monitoring-0.1.0",
+      "pname": "triton-flox-monitoring",
+      "rev": "4932bd5658fa9ac2cb0a8c12189dc1008f2ee10a",
+      "rev_count": 2,
+      "rev_date": "2026-03-16T02:19:44Z",
+      "scrape_date": "2026-03-17T16:05:37.172903566Z",
+      "stabilities": [
+        "unstable",
+        "staging",
+        "stable"
+      ],
+      "unfree": false,
+      "version": "0.1.0",
+      "outputs_to_install": [
+        "out"
+      ],
+      "outputs": {
+        "out": "/nix/store/r4aab89l1r8jp1rwbpvi57graricmvb0-triton-flox-monitoring-0.1.0"
+      },
+      "system": "x86_64-linux",
+      "group": "toplevel",
+      "priority": 5
+    }
+  ]
+}

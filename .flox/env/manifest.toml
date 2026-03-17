@@ -1,0 +1,433 @@
+version = 1
+
+[install]
+prometheus.pkg-path = "prometheus"
+grafana.pkg-path = "grafana"
+curl.pkg-path = "curl"
+jq.pkg-path = "jq"
+triton-monitoring.pkg-path = "flox/triton-flox-monitoring"
+triton-monitoring.systems = ["x86_64-linux", "aarch64-darwin"]
+
+
+[hook]
+on-activate = '''
+  # ── Runtime defaults (override at activation: VAR=value flox activate -s) ──
+  export TRITON_HOST="${TRITON_HOST:-steve-ethos.penguin-logarithm.ts.net}"
+  export TRITON_METRICS_PORT="${TRITON_METRICS_PORT:-8002}"
+  export PROMETHEUS_HOST="${PROMETHEUS_HOST:-0.0.0.0}"
+  export PROMETHEUS_PORT="${PROMETHEUS_PORT:-9090}"
+  export GF_SERVER_HTTP_ADDR="${GF_SERVER_HTTP_ADDR:-0.0.0.0}"
+  export GF_SERVER_HTTP_PORT="${GF_SERVER_HTTP_PORT:-3000}"
+  export GF_SECURITY_ADMIN_PASSWORD="${GF_SECURITY_ADMIN_PASSWORD:-admin}"
+
+  # ── Early guard ──
+  if [ -z "$FLOX_ENV_CACHE" ]; then
+    echo "ERROR: FLOX_ENV_CACHE is not set. Cannot configure environment."
+    return 1
+  fi
+
+  # ── RESET support (wipe cache for clean regeneration) ─────────────
+  if [ "${RESET:-0}" = "1" ]; then
+    echo ":: RESET=1 — wiping cached configs and data..."
+    echo ":: WARNING: If services are running, restart them after activation"
+    rm -rf "$FLOX_ENV_CACHE/grafana" "$FLOX_ENV_CACHE/prometheus" "$FLOX_ENV_CACHE/prometheus.yml"
+  fi
+
+  # ── Modular setup functions ──
+
+  setup_directories() {
+    mkdir -p "$FLOX_ENV_CACHE/grafana/data/log" \
+             "$FLOX_ENV_CACHE/grafana/provisioning/datasources" \
+             "$FLOX_ENV_CACHE/grafana/provisioning/dashboards" \
+             "$FLOX_ENV_CACHE/grafana/dashboards" \
+             "$FLOX_ENV_CACHE/grafana/plugins" \
+             "$FLOX_ENV_CACHE/prometheus/data" \
+      || { echo "ERROR: Failed to create cache directories"; return 1; }
+  }
+
+  export_grafana_paths() {
+    export GF_PATHS_PROVISIONING="$FLOX_ENV_CACHE/grafana/provisioning"
+    export GF_PATHS_DATA="$FLOX_ENV_CACHE/grafana/data"
+    export GF_PATHS_LOGS="$FLOX_ENV_CACHE/grafana/data/log"
+    export GF_PATHS_PLUGINS="$FLOX_ENV_CACHE/grafana/plugins"
+    export GRAFANA_DASHBOARDS_DIR="$FLOX_ENV_CACHE/grafana/dashboards"
+    export GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH="$FLOX_ENV_CACHE/grafana/dashboards/triton.json"
+  }
+
+  generate_grafana_config() {
+    # grafana.ini — always regenerated (no user-editable state)
+    # Password is read by Grafana from GF_SECURITY_ADMIN_PASSWORD env var
+    cat > "$FLOX_ENV_CACHE/grafana/grafana.ini" <<'GRAFANA_INI'
+[analytics]
+reporting_enabled = false
+check_for_updates = false
+check_for_plugin_updates = false
+
+[auth.anonymous]
+enabled = true
+org_role = Viewer
+
+[security]
+admin_user = admin
+GRAFANA_INI
+
+    # Datasource provisioning — always regenerated (depends on PROMETHEUS vars)
+    cat > "$FLOX_ENV_CACHE/grafana/provisioning/datasources/prometheus.yaml" <<DATASOURCE
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://${PROMETHEUS_HOST}:${PROMETHEUS_PORT}
+    isDefault: true
+    editable: true
+DATASOURCE
+
+    # Dashboard provider — always regenerated
+    cat > "$FLOX_ENV_CACHE/grafana/provisioning/dashboards/dashboard.yaml" <<DASHPROV
+apiVersion: 1
+providers:
+  - name: default
+    orgId: 1
+    folder: ""
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    allowUiUpdates: true
+    options:
+      path: ${GRAFANA_DASHBOARDS_DIR}
+      foldersFromFilesStructure: false
+DASHPROV
+
+    # Dashboard JSON — guarded (preserves user edits, no variable dependencies)
+    if [ ! -f "$FLOX_ENV_CACHE/grafana/dashboards/triton.json" ]; then
+      echo ":: Seeding triton.json dashboard"
+      cat > "$FLOX_ENV_CACHE/grafana/dashboards/triton.json" <<'DASHBOARD_STUB'
+{
+  "annotations": {
+    "list": [
+      {
+        "builtIn": 1,
+        "datasource": { "type": "grafana", "uid": "-- Grafana --" },
+        "enable": true,
+        "hide": true,
+        "iconColor": "rgba(0, 211, 255, 1)",
+        "name": "Annotations & Alerts",
+        "target": { "limit": 100, "matchAny": false, "tags": [], "type": "dashboard" },
+        "type": "dashboard"
+      }
+    ]
+  },
+  "description": "Monitoring NVIDIA Triton Inference Server",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 0,
+  "id": null,
+  "links": [],
+  "liveNow": false,
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "description": "Inferences per second by model",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 0, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "auto", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 80 } ] },
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "id": 1,
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "single", "sort": "none" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "rate(nv_inference_count{model=\"$model\"}[$__rate_interval])", "instant": false, "legendFormat": "{{model}} (v{{version}})", "range": true, "refId": "A" } ],
+      "title": "Inference Throughput",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "description": "Successful inference requests per minute",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 0, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "auto", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 80 } ] },
+          "unit": "req/min"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "id": 2,
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "single", "sort": "none" } },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "increase(nv_inference_request_success{model=\"$model\"}[1m])", "instant": false, "legendFormat": "Success/min ({{model}})", "range": true, "refId": "A" },
+        { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "increase(nv_inference_request_failure{model=\"$model\"}[1m])", "hide": false, "instant": false, "legendFormat": "Failure/min ({{model}})", "range": true, "refId": "B" }
+      ],
+      "title": "Request Success / Failure Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "description": "Average end-to-end request latency (queue + compute) in milliseconds",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 0, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "auto", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 80 } ] },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 3,
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "single", "sort": "none" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "rate(nv_inference_request_duration_us{model=\"$model\"}[$__rate_interval]) / rate(nv_inference_request_success{model=\"$model\"}[$__rate_interval]) / 1000", "instant": false, "legendFormat": "Avg Request Latency ({{model}})", "range": true, "refId": "A" } ],
+      "title": "Average Request Latency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "description": "Average time requests spend in queue before execution (milliseconds)",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 0, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "auto", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 80 } ] },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 4,
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "single", "sort": "none" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "rate(nv_inference_queue_duration_us{model=\"$model\"}[$__rate_interval]) / rate(nv_inference_request_success{model=\"$model\"}[$__rate_interval]) / 1000", "instant": false, "legendFormat": "Avg Queue Time ({{model}})", "range": true, "refId": "A" } ],
+      "title": "Average Queue Time",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "description": "Breakdown of compute time: input processing, inference, and output processing (milliseconds)",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 10, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "auto", "spanNulls": false, "stacking": { "group": "A", "mode": "normal" }, "thresholdsStyle": { "mode": "off" } },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 80 } ] },
+          "unit": "ms"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "id": 5,
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "single", "sort": "none" } },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "rate(nv_inference_compute_input_duration_us{model=\"$model\"}[$__rate_interval]) / rate(nv_inference_exec_count{model=\"$model\"}[$__rate_interval]) / 1000", "instant": false, "legendFormat": "Compute Input ({{model}})", "range": true, "refId": "A" },
+        { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "rate(nv_inference_compute_infer_duration_us{model=\"$model\"}[$__rate_interval]) / rate(nv_inference_exec_count{model=\"$model\"}[$__rate_interval]) / 1000", "hide": false, "instant": false, "legendFormat": "Compute Infer ({{model}})", "range": true, "refId": "B" },
+        { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "rate(nv_inference_compute_output_duration_us{model=\"$model\"}[$__rate_interval]) / rate(nv_inference_exec_count{model=\"$model\"}[$__rate_interval]) / 1000", "hide": false, "instant": false, "legendFormat": "Compute Output ({{model}})", "range": true, "refId": "C" }
+      ],
+      "title": "Compute Time Breakdown",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "description": "Number of inference requests waiting to be processed",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 0, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "auto", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "yellow", "value": 10 }, { "color": "red", "value": 50 } ] },
+          "unit": "none"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "id": 6,
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "single", "sort": "none" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "nv_inference_pending_request_count{model=\"$model\"}", "instant": false, "legendFormat": "Pending ({{model}})", "range": true, "refId": "A" } ],
+      "title": "Pending Requests",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "description": "GPU utilization percentage across all GPUs",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 10, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "auto", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "mappings": [],
+          "max": 1, "min": 0,
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 0.9 } ] },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 24 },
+      "id": 7,
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "single", "sort": "none" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "nv_gpu_utilization", "instant": false, "legendFormat": "GPU {{gpu_uuid}}", "range": true, "refId": "A" } ],
+      "title": "GPU Utilization",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "description": "GPU memory usage as a percentage of total available memory",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 10, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "auto", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "mappings": [],
+          "max": 1, "min": 0,
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 0.9 } ] },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 24 },
+      "id": 8,
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "single", "sort": "none" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "nv_gpu_memory_used_bytes / nv_gpu_memory_total_bytes", "instant": false, "legendFormat": "GPU {{gpu_uuid}}", "range": true, "refId": "A" } ],
+      "title": "GPU Memory Usage",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "description": "GPU power draw in watts versus the power limit",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 0, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "auto", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 80 } ] },
+          "unit": "watt"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 32 },
+      "id": 9,
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "single", "sort": "none" } },
+      "targets": [
+        { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "nv_gpu_power_usage", "instant": false, "legendFormat": "Power Usage (GPU {{gpu_uuid}})", "range": true, "refId": "A" },
+        { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "nv_gpu_power_limit", "hide": false, "instant": false, "legendFormat": "Power Limit (GPU {{gpu_uuid}})", "range": true, "refId": "B" }
+      ],
+      "title": "GPU Power",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "description": "Cumulative inference execution count by model",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": { "axisCenteredZero": false, "axisColorMode": "text", "axisLabel": "", "axisPlacement": "auto", "barAlignment": 0, "drawStyle": "line", "fillOpacity": 0, "gradientMode": "none", "hideFrom": { "legend": false, "tooltip": false, "viz": false }, "insertNulls": false, "lineInterpolation": "linear", "lineWidth": 1, "pointSize": 5, "scaleDistribution": { "type": "linear" }, "showPoints": "auto", "spanNulls": false, "stacking": { "group": "A", "mode": "none" }, "thresholdsStyle": { "mode": "off" } },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 80 } ] },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 32 },
+      "id": 10,
+      "options": { "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "single", "sort": "none" } },
+      "targets": [ { "datasource": { "type": "prometheus", "uid": "Prometheus" }, "editorMode": "code", "expr": "nv_inference_exec_count{model=\"$model\"}", "instant": false, "legendFormat": "Exec Count ({{model}} v{{version}})", "range": true, "refId": "A" } ],
+      "title": "Cumulative Inference Executions",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "",
+  "schemaVersion": 38,
+  "style": "dark",
+  "tags": [],
+  "templating": {
+    "list": [
+      {
+        "current": { "selected": false, "text": "", "value": "" },
+        "datasource": { "type": "prometheus", "uid": "Prometheus" },
+        "definition": "label_values(model)",
+        "hide": 0,
+        "includeAll": false,
+        "label": "model",
+        "multi": false,
+        "name": "model",
+        "options": [],
+        "query": { "query": "label_values(model)", "refId": "StandardVariableQuery" },
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "sort": 0,
+        "type": "query"
+      }
+    ]
+  },
+  "time": { "from": "now-30m", "to": "now" },
+  "timepicker": {},
+  "timezone": "",
+  "title": "Triton Inference Server",
+  "uid": "triton-inference-server",
+  "version": 1,
+  "weekStart": ""
+}
+DASHBOARD_STUB
+    fi
+  }
+
+  generate_prometheus_config() {
+    cat > "$FLOX_ENV_CACHE/prometheus.yml" <<PROMCFG
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "triton"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["${TRITON_HOST}:${TRITON_METRICS_PORT}"]
+PROMCFG
+  }
+
+  print_banner() {
+    echo ""
+    echo "  triton-monitoring"
+    echo "  ────────────────────────────────────────"
+    echo "  Prometheus : http://localhost:${PROMETHEUS_PORT}"
+    echo "  Grafana    : http://localhost:${GF_SERVER_HTTP_PORT}"
+    echo "  Scraping   : ${TRITON_HOST}:${TRITON_METRICS_PORT}"
+    echo ""
+    echo "  Start services : flox services start"
+    echo "  Check status   : flox services status"
+    echo ""
+  }
+
+  main() {
+    setup_directories || return 1
+    export_grafana_paths
+    generate_grafana_config
+    generate_prometheus_config
+    print_banner
+    cd "$FLOX_ENV_PROJECT"
+  }
+
+  main
+'''
+
+[services]
+prometheus.command = '''
+  exec prometheus \
+    --config.file="$FLOX_ENV_CACHE/prometheus.yml" \
+    --storage.tsdb.path="$FLOX_ENV_CACHE/prometheus/data" \
+    --web.listen-address="${PROMETHEUS_HOST}:${PROMETHEUS_PORT}"
+'''
+grafana.command = '''
+  GRAFANA_HOMEPATH="$(dirname "$(dirname "$(command -v grafana)")")/share/grafana"
+  exec grafana server \
+    --homepath="$GRAFANA_HOMEPATH" \
+    --config="$FLOX_ENV_CACHE/grafana/grafana.ini"
+'''
+
+[options]
