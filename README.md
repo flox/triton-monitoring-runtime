@@ -24,12 +24,13 @@ Then open:
 
 ## Platform support
 
-The `flox/triton-flox-monitoring` package is constrained to:
+The `flox/triton-metrics-stack` package supports:
 
 - `x86_64-linux`
+- `x86_64-darwin` (Intel Mac)
 - `aarch64-darwin` (Apple Silicon)
 
-Intel Mac (`x86_64-darwin`) and ARM Linux (`aarch64-linux`) are not supported.
+ARM Linux (`aarch64-linux`) is not supported.
 
 ## Environment variables
 
@@ -39,6 +40,7 @@ Override any variable at activation time: `VAR=value flox activate -s`
 |----------|---------|-------------|
 | `TRITON_HOST` | `steve-ethos.penguin-logarithm.ts.net` | Remote Triton server hostname (Tailscale) |
 | `TRITON_METRICS_PORT` | `8002` | Triton Prometheus metrics port |
+| `TRITON_HTTP_PORT` | `8000` | Triton HTTP port (used for health checks) |
 | `RESET` | `0` | Set to `1` to wipe cached configs/data and regenerate from scratch |
 | `PROMETHEUS_HOST` | `0.0.0.0` | Prometheus listen address |
 | `PROMETHEUS_PORT` | `9090` | Prometheus listen port |
@@ -67,17 +69,14 @@ Override any variable at activation time: `VAR=value flox activate -s`
 
 ## How it works
 
-This environment installs `prometheus`, `grafana`, `curl`, `jq`, and the [`flox/triton-flox-monitoring`](https://github.com/barstoolbluz/build-triton-flox-monitoring) package. On activation, the inline `on-activate` hook:
+This environment installs `prometheus`, `grafana`, `curl`, `jq`, and the `flox/triton-metrics-stack` package. On activation:
 
-1. Exports runtime-configurable defaults for all environment variables
-2. Creates directory structure for Grafana and Prometheus data
-3. Seeds `grafana.ini`, datasource provisioning, dashboard provider, and a 10-panel `triton.json` dashboard
-4. Generates `prometheus.yml` targeting `$TRITON_HOST:$TRITON_METRICS_PORT`
-5. Prints a summary banner with service URLs
+1. The hook sets deployment-specific defaults (`TRITON_HOST`, `TRITON_METRICS_PORT`) and handles `RESET` cache wipe
+2. `triton-metrics-init` is sourced -- sets remaining defaults, creates mutable dirs in `$FLOX_ENV_CACHE`, exports Grafana paths, generates Prometheus and Grafana provisioning configs, and checks Triton reachability
+3. `triton-metrics-prometheus` starts Prometheus with the generated config
+4. `triton-metrics-grafana` starts Grafana with the pre-built dashboard
 
-Services (`prometheus`, `grafana`) are started via `flox activate -s` or `flox services start`.
-
-Unlike vllm-monitoring and llamacpp-monitoring (which use packaged init/service scripts), triton-monitoring uses a self-contained inline hook in the manifest. All Grafana configs and the dashboard JSON are generated directly by the hook.
+Static assets (dashboard JSON, `grafana.ini`) live in the immutable Nix store via the package. Mutable state (Prometheus TSDB, Grafana data, generated configs) lives in `$FLOX_ENV_CACHE` -- the project directory stays clean.
 
 ## Architecture
 
@@ -85,8 +84,8 @@ Unlike vllm-monitoring and llamacpp-monitoring (which use packaged init/service 
 Attendee Laptop (macOS/Linux)              Remote Triton Host (Tailscale)
 ┌──────────────────────┐                  ┌────────────────────────┐
 │                      │                  │  Triton Inference Svr  │
-│  Prometheus          │   Tailscale net  │  :8002 (/metrics)      │
-│  (scrapes metrics)   │ ──────────────→  │                        │
+│  Prometheus          │   Tailscale net  │  :$TRITON_METRICS_PORT │
+│  (scrapes metrics)   │ ──────────────→  │  (/metrics)            │
 │  localhost:9090      │                  └────────────────────────┘
 │                      │
 │  Grafana             │
@@ -101,7 +100,7 @@ Attendee Laptop (macOS/Linux)              Remote Triton Host (Tailscale)
 |---------|-----|-------------|
 | Prometheus | http://localhost:9090 | Metrics query UI |
 | Grafana | http://localhost:3000 | Dashboard UI (anonymous access, no login) |
-| Triton Metrics | http://\<TRITON_HOST\>:8002 | Remote Prometheus metrics (Tailscale) |
+| Triton Metrics | http://\<TRITON_HOST\>:\<TRITON_METRICS_PORT\> | Remote Prometheus metrics endpoint |
 
 ## Authentication
 
@@ -117,20 +116,20 @@ prometheus.pkg-path = "prometheus"
 grafana.pkg-path = "grafana"
 curl.pkg-path = "curl"
 jq.pkg-path = "jq"
-triton-monitoring.pkg-path = "flox/triton-flox-monitoring"
-triton-monitoring.systems = ["x86_64-linux", "aarch64-darwin"]
+triton-monitoring.pkg-path = "flox/triton-metrics-stack"
+triton-monitoring.systems = ["x86_64-linux", "aarch64-darwin", "x86_64-darwin"]
 
 [hook]
 on-activate = '''
-  # Runtime defaults (override at activation: VAR=value flox activate -s)
   export TRITON_HOST="${TRITON_HOST:-steve-ethos.penguin-logarithm.ts.net}"
   export TRITON_METRICS_PORT="${TRITON_METRICS_PORT:-8002}"
-  # ... (generates Grafana config, Prometheus config, prints banner)
+  # ... (RESET support, sources triton-metrics-init, prints banner)
+  . triton-metrics-init
 '''
 
 [services]
-prometheus.command = "exec prometheus --config.file=... --storage.tsdb.path=..."
-grafana.command = "exec grafana server --homepath=... --config=..."
+prometheus.command = "triton-metrics-prometheus"
+grafana.command = "triton-metrics-grafana"
 ```
 
 See `.flox/env/manifest.toml` for the full hook.
@@ -142,22 +141,29 @@ triton-monitoring/
   .flox/env/manifest.toml      # Flox manifest (packages, hook, services)
   README.md                     # This file
   FLOX.md                       # Flox environment creation guide
-  TESTING-REPORT.md             # End-to-end testing report
   .gitignore
+
+  # Static assets in Nix store (via flox/triton-metrics-stack package):
+  $FLOX_ENV/share/triton-metrics-stack/
+    grafana/
+      grafana.ini               # Grafana server configuration
+      dashboards/
+        triton.json             # 10-panel Triton dashboard
+      provisioning/             # Provisioning templates
+    prometheus.yml.template     # Prometheus config template
 
   # Generated at activation in $FLOX_ENV_CACHE:
   $FLOX_ENV_CACHE/
-    prometheus.yml              # Prometheus scrape config
+    config/
+      prometheus.yml            # Prometheus scrape config (expanded)
     grafana/
-      grafana.ini               # Grafana server configuration
       provisioning/
         datasources/
-          prometheus.yaml       # Prometheus datasource
+          prometheus.yaml       # Prometheus datasource (expanded)
         dashboards/
-          dashboard.yaml        # File-based dashboard provider
-      dashboards/
-        triton.json             # 10-panel Triton dashboard
+          dashboard.yaml        # File-based dashboard provider (expanded)
       data/                     # Grafana runtime data
+        log/                    # Grafana logs
       plugins/                  # Grafana plugins
     prometheus/data/            # Prometheus TSDB data
 ```
@@ -170,6 +176,9 @@ curl -s http://localhost:9090/api/v1/targets | jq '.data.activeTargets[] | {scra
 
 # Check Triton metrics directly
 curl -s http://$TRITON_HOST:$TRITON_METRICS_PORT/metrics | head -20
+
+# Check Triton health (HTTP API)
+curl -s http://$TRITON_HOST:$TRITON_HTTP_PORT/v2/health/ready
 
 # View service logs
 flox services logs prometheus
